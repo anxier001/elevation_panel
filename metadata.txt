@@ -1,0 +1,13 @@
+[general]
+name=海拔实时显示
+description=鼠标移动时实时显示DEM栅格图层的高程值
+version=1.0.0
+qgisMinimumVersion=3.16
+author=ZhuZhou
+email=zhu_zhou@aliyun.com
+
+about=在极简停靠面板中实时显示鼠标位置的海拔，支持坐标系自动转换和停止显示。
+category=数据分析
+repository=https://github.com/anxier001/elevation_panel.git
+tracker=https://github.com/anxier001/elevation_panel/issues
+icon=icon.png
