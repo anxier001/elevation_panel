@@ -1,54 +1,65 @@
-from qgis.PyQt.QtCore import Qt, QCoreApplication, QSettings
+from qgis.PyQt.QtCore import Qt, QCoreApplication, QSettings, QEvent, QObject
 from qgis.PyQt.QtWidgets import QDockWidget, QWidget, QHBoxLayout, QComboBox, QLabel, QSizePolicy
 from qgis.core import QgsProject, QgsRasterLayer, QgsRaster, QgsCoordinateTransform, QgsPointXY
 from qgis.utils import iface
 
-class ElevationPanelPlugin:
+class ElevationPanelPlugin(QObject):  # 继承 QObject 以支持事件过滤器
     def __init__(self, iface):
+        super().__init__()  # 必须调用父类构造器
         self.iface = iface
         self.dock_widget = None
         self.layer_combo = None
+        self.band_combo = None
         self.elev_label = None
+        self.canvas = None  # 将在 initGui 中赋值
+        
+        self.style_stop = """
+            background-color: rgb(255, 209, 237);
+            border: 1px solid rgb(153, 153, 153);
+            border-radius: 3px;
+            padding: 0px;
+        """
+        self.style_dem = """
+            background-color: rgb(185, 245, 178);
+            border: 1px solid rgb(153, 153, 153);
+            border-radius: 3px;
+            padding: 0px;
+        """
 
     def initGui(self):
         self.dock_widget = QDockWidget("海拔", self.iface.mainWindow())
         self.dock_widget.setAllowedAreas(Qt.RightDockWidgetArea | Qt.LeftDockWidgetArea | Qt.TopDockWidgetArea | Qt.BottomDockWidgetArea)
         self.dock_widget.setFeatures(QDockWidget.DockWidgetClosable | QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
         
-        # 主控件：水平一行，边距和间距
         widget = QWidget()
         layout = QHBoxLayout()
         layout.setContentsMargins(5, 0, 5, 0)
         layout.setSpacing(5)
         
-        # 下拉框（选择DEM图层）
         self.layer_combo = QComboBox()
         self.layer_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.layer_combo.setMinimumWidth(50)
+        self.layer_combo.currentIndexChanged.connect(self.on_layer_changed)
         layout.addWidget(self.layer_combo)
         
-        # 海拔数值标签（固定宽度80，垂直拉伸，带背景色、黑色边框、圆角）
+        self.band_combo = QComboBox()
+        self.band_combo.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+        self.band_combo.setFixedWidth(50)
+        self.band_combo.setEnabled(False)
+        layout.addWidget(self.band_combo)
+        
         self.elev_label = QLabel("---")
         self.elev_label.setAlignment(Qt.AlignCenter)
-        self.elev_label.setFixedWidth(80)
+        self.elev_label.setFixedWidth(50)
         self.elev_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
-        # ===== 修改点：增加 border-radius: 4px，使海拔框变为圆角矩形 =====
-        self.elev_label.setStyleSheet("""
-            background-color: rgb(255, 209, 237);
-            border: 1px solid black;
-            border-radius: 4px;
-            padding: 0px;
-        """)
+        self.elev_label.setStyleSheet(self.style_stop)
         layout.addWidget(self.elev_label)
         
         widget.setLayout(layout)
         self.dock_widget.setWidget(widget)
-        
-        # 固定窗口高度为40像素
         self.dock_widget.setFixedHeight(40)
         self.dock_widget.setMinimumWidth(180)
         
-        # 恢复上次停靠位置（默认左下角）
         settings = QSettings()
         dock_area = settings.value("elevation_panel/dock_area", Qt.BottomDockWidgetArea, type=int)
         floating = settings.value("elevation_panel/floating", False, type=bool)
@@ -68,14 +79,46 @@ class ElevationPanelPlugin:
             else:
                 self.iface.addDockWidget(Qt.RightDockWidgetArea, self.dock_widget)
         
-        # 初始化图层列表
-        self.refresh_layer_list()
-        QgsProject.instance().layersAdded.connect(self.refresh_layer_list)
-        QgsProject.instance().layersRemoved.connect(self.refresh_layer_list)
-        self.iface.mapCanvas().xyCoordinates.connect(self.on_mouse_move)
+        # 获取画布并安装事件过滤器
+        self.canvas = self.iface.mapCanvas()
+        self.canvas.installEventFilter(self)  # 现在 self 是 QObject，可以接受
+        
+        self.refresh_layer_list(block_signal=True)
+        
+        saved_name = settings.value("elevation_panel/selected_layer_name", "", type=str)
+        found = False
+        if saved_name:
+            for i in range(self.layer_combo.count()):
+                layer_id = self.layer_combo.itemData(i)
+                if layer_id:
+                    layer = QgsProject.instance().mapLayer(layer_id)
+                    if layer and layer.name() == saved_name:
+                        self.layer_combo.setCurrentIndex(i)
+                        found = True
+                        break
+        if not found:
+            self.layer_combo.setCurrentIndex(0)
+        
+        self.update_band_list()
+        self.update_label_state()
+        
+        QgsProject.instance().layersAdded.connect(lambda: self.refresh_layer_list(block_signal=True))
+        QgsProject.instance().layersRemoved.connect(lambda: self.refresh_layer_list(block_signal=True))
+        self.canvas.xyCoordinates.connect(self.on_mouse_move)
+
+    def eventFilter(self, obj, event):
+        if obj == self.canvas and event.type() == QEvent.Leave:
+            self.reset_label_to_placeholder()
+        return super().eventFilter(obj, event)
+
+    def reset_label_to_placeholder(self):
+        raster = self.get_selected_raster()
+        if raster is not None:
+            self.set_label_state("---", True)
+        else:
+            self.set_label_state("已停止", False)
 
     def unload(self):
-        # 保存位置
         settings = QSettings()
         if self.dock_widget.isFloating():
             settings.setValue("elevation_panel/floating", True)
@@ -85,31 +128,107 @@ class ElevationPanelPlugin:
             dock_area = self.iface.mainWindow().dockWidgetArea(self.dock_widget)
             settings.setValue("elevation_panel/dock_area", dock_area)
         
-        # 断开信号
+        # 移除事件过滤器
+        if self.canvas:
+            self.canvas.removeEventFilter(self)
         try:
-            self.iface.mapCanvas().xyCoordinates.disconnect(self.on_mouse_move)
+            self.canvas.xyCoordinates.disconnect(self.on_mouse_move)
         except TypeError:
             pass
         if self.dock_widget:
             self.iface.removeDockWidget(self.dock_widget)
             self.dock_widget.deleteLater()
         try:
-            QgsProject.instance().layersAdded.disconnect(self.refresh_layer_list)
-            QgsProject.instance().layersRemoved.disconnect(self.refresh_layer_list)
+            QgsProject.instance().layersAdded.disconnect()
+            QgsProject.instance().layersRemoved.disconnect()
         except TypeError:
             pass
 
-    def refresh_layer_list(self):
+    def set_label_state(self, text, is_dem):
+        self.elev_label.setText(text)
+        if is_dem:
+            self.elev_label.setStyleSheet(self.style_dem)
+        else:
+            self.elev_label.setStyleSheet(self.style_stop)
+
+    def update_label_state(self):
+        raster = self.get_selected_raster()
+        if raster is not None:
+            self.set_label_state("---", True)
+            self.band_combo.setEnabled(True)
+        else:
+            self.set_label_state("已停止", False)
+            self.band_combo.setEnabled(False)
+            self.band_combo.clear()
+
+    def update_band_list(self):
+        raster = self.get_selected_raster()
+        self.band_combo.blockSignals(True)
+        self.band_combo.clear()
+        if raster is not None and isinstance(raster, QgsRasterLayer):
+            band_count = raster.bandCount()
+            for i in range(1, band_count + 1):
+                band_name = raster.bandName(i)
+                if not band_name:
+                    band_name = f"波段{i}"
+                self.band_combo.addItem(band_name, i)
+            settings = QSettings()
+            key = f"elevation_panel/band_{raster.id()}"
+            saved_band = settings.value(key, 1, type=int)
+            index = self.band_combo.findData(saved_band)
+            if index >= 0:
+                self.band_combo.setCurrentIndex(index)
+            else:
+                self.band_combo.setCurrentIndex(0)
+            self.band_combo.setEnabled(True)
+        else:
+            self.band_combo.setEnabled(False)
+        self.band_combo.blockSignals(False)
+
+    def refresh_layer_list(self, block_signal=False):
+        if block_signal:
+            self.layer_combo.blockSignals(True)
+        
         self.layer_combo.clear()
-        # 添加“停止显示”选项
         self.layer_combo.addItem("⏹ 停止显示海拔", None)
         self.layer_combo.insertSeparator(1)
-        # 添加所有 DEM 栅格图层
+        
         for layer in QgsProject.instance().mapLayers().values():
             if isinstance(layer, QgsRasterLayer) and layer.bandCount() >= 1:
-                self.layer_combo.addItem(layer.name(), layer.id())
+                dp = layer.dataProvider()
+                if dp is None:
+                    continue
+                data_type = dp.dataType(1)
+                if data_type == 0:  # Unknown
+                    continue
+                if dp.xSize() > 0 and dp.ySize() > 0:
+                    self.layer_combo.addItem(layer.name(), layer.id())
+        
         if self.layer_combo.count() == 2:
             self.layer_combo.addItem("(无DEM图层)", None)
+        
+        if block_signal:
+            self.layer_combo.blockSignals(False)
+            
+            settings = QSettings()
+            saved_name = settings.value("elevation_panel/selected_layer_name", "", type=str)
+            found = False
+            if saved_name:
+                for i in range(self.layer_combo.count()):
+                    layer_id = self.layer_combo.itemData(i)
+                    if layer_id:
+                        layer = QgsProject.instance().mapLayer(layer_id)
+                        if layer and layer.name() == saved_name:
+                            self.layer_combo.setCurrentIndex(i)
+                            found = True
+                            break
+            
+            if found:
+                self.on_layer_changed()
+            else:
+                self.layer_combo.setCurrentIndex(0)
+                self.update_band_list()
+                self.update_label_state()
 
     def get_selected_raster(self):
         layer_id = self.layer_combo.currentData()
@@ -120,11 +239,25 @@ class ElevationPanelPlugin:
             return layer
         return None
 
+    def on_layer_changed(self):
+        settings = QSettings()
+        raster = self.get_selected_raster()
+        if raster:
+            settings.setValue("elevation_panel/selected_layer_name", raster.name())
+        else:
+            settings.setValue("elevation_panel/selected_layer_name", "")
+        self.update_band_list()
+        self.update_label_state()
+
     def on_mouse_move(self, point: QgsPointXY):
         raster = self.get_selected_raster()
         if raster is None:
-            self.elev_label.setText("无海拔数据")
+            self.set_label_state("已停止", False)
             return
+        
+        band = self.band_combo.currentData()
+        if band is None:
+            band = 1
         
         canvas_crs = self.iface.mapCanvas().mapSettings().destinationCrs()
         raster_crs = raster.crs()
@@ -133,7 +266,7 @@ class ElevationPanelPlugin:
                 transform = QgsCoordinateTransform(canvas_crs, raster_crs, QgsProject.instance())
                 sample_point = transform.transform(point)
             except Exception:
-                self.elev_label.setText("转换错误")
+                self.set_label_state("转换错误", True)
                 return
         else:
             sample_point = point
@@ -142,18 +275,18 @@ class ElevationPanelPlugin:
         if ident.isValid():
             results = ident.results()
             if results:
-                val = list(results.values())[0]
+                val = results.get(band)
                 if val is not None:
                     if isinstance(val, (int, float)) and val < -1000:
-                        self.elev_label.setText("无数据")
+                        self.set_label_state("无数据", True)
                     else:
-                        self.elev_label.setText(f"{val:.2f}")
+                        self.set_label_state(f"{val:.2f}", True)
                 else:
-                    self.elev_label.setText("N/A")
+                    self.set_label_state("N/A", True)
             else:
-                self.elev_label.setText("无数据")
+                self.set_label_state("无数据", True)
         else:
-            self.elev_label.setText("超出范围")
+            self.set_label_state("超出范围", True)
 
     def tr(self, message):
         return QCoreApplication.translate("ElevationPanel", message)

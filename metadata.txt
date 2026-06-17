@@ -1,6 +1,6 @@
 [general]
 name=海拔实时显示
-description=鼠标移动时实时显示DEM栅格图层的高程值
+description=鼠标移动时实时显示DEM栅格图层的高程值，支持多波段选择，界面简洁易用。
 version=1.0.0
 qgisMinimumVersion=3.16
 author=ZhuZhou
